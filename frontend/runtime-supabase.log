@@ -1,0 +1,47 @@
+   ▲ Next.js 15.5.29
+   - Local:        http://127.0.0.1:3000
+   - Network:      http://127.0.0.1:3000
+   - Environments: .env.local
+
+ ✓ Starting...
+ ✓ Ready in 2.2s
+ ○ Compiling /settings/providers ...
+ ✓ Compiled /settings/providers in 1159ms (632 modules)
+ GET /settings/providers 200 in 1531ms
+ ○ Compiling / ...
+ ✓ Compiled / in 1099ms (643 modules)
+ GET / 200 in 2198ms
+ GET / 200 in 276ms
+ GET / 200 in 188ms
+ GET / 200 in 401ms
+ ✓ Compiled in 2.3s (652 modules)
+ ✓ Compiled in 338ms (281 modules)
+ ✓ Compiled in 251ms (281 modules)
+ GET / 200 in 946ms
+ ✓ Compiled in 1602ms (654 modules)
+ GET / 200 in 305ms
+ ✓ Compiled in 270ms (282 modules)
+ GET / 200 in 39ms
+ ✓ Compiled in 240ms (654 modules)
+ GET / 200 in 42ms
+ ✓ Compiled in 288ms (282 modules)
+ GET / 200 in 40ms
+ ✓ Compiled in 453ms (654 modules)
+ GET / 200 in 1062ms
+ ✓ Compiled in 535ms (654 modules)
+ GET / 200 in 164ms
+ ✓ Compiled in 307ms (654 modules)
+ GET / 200 in 1138ms
+ GET / 200 in 179ms
+ ✓ Compiled in 476ms (654 modules)
+ GET / 200 in 90ms
+ ✓ Compiled in 469ms (654 modules)
+ GET / 200 in 149ms
+ GET / 200 in 929ms
+ GET / 200 in 150ms
+ ✓ Compiled in 546ms (654 modules)
+ GET / 200 in 122ms
+ ✓ Compiled in 385ms (654 modules)
+ GET / 200 in 102ms
+ GET / 200 in 194ms
+ GET / 200 in 210ms

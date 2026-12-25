@@ -1,6 +1,8 @@
 import ipaddress
 import logging
 import sqlite3
+from datetime import datetime, timezone
+from io import BytesIO
 from typing import Literal
 from uuid import uuid4
 
@@ -10,6 +12,7 @@ from pydantic import BaseModel, Field, SecretStr, field_validator
 from app.api.media import MediaResponse, serialize
 from app.core.config import get_settings
 from app.db.database import get_db
+from app.db.models import MediaAsset
 from app.services.content_analysis import AnalysisProviderError
 from app.services.content_workflow import GeneratedArtifact, _persist_artifacts
 from app.services.provider_manager import (
@@ -24,6 +27,49 @@ from app.services.workflow_models import WorkflowAsset
 
 
 logger = logging.getLogger(__name__)
+
+
+def _persist_user_generated_image(
+    request: Request,
+    repository,
+    request_id,
+    content: bytes,
+    content_type: str,
+    extension: str,
+) -> MediaAsset:
+    storage_key = f"generated/{repository.project_id}/{repository.user_id}/{request_id}"
+    existing = repository.get_by_object_key(storage_key)
+    if existing is not None:
+        return existing
+
+    asset_id = str(uuid4())
+    asset = MediaAsset(
+        id=asset_id,
+        original_filename=f"provider-generated-{request_id}{extension}",
+        content_type=content_type,
+        size_bytes=len(content),
+        storage_key=storage_key,
+        created_at=datetime.now(timezone.utc),
+        asset_url=f"/api/media/{asset_id}/preview?project_id={repository.project_id}",
+    )
+
+    repository.insert(asset)
+
+    try:
+        request.app.state.storage.put_as_user(
+            BytesIO(content),
+            storage_key,
+            content_type,
+            len(content),
+            repository.user_token,
+        )
+    except (StorageError, OSError):
+        try:
+            repository.delete(asset.id)
+        finally:
+            request.app.state.storage.delete_as_user(storage_key, repository.user_token)
+        raise
+    return asset
 
 
 def require_local_provider_access(request: Request) -> None:

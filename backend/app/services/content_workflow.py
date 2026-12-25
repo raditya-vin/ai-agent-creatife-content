@@ -10,7 +10,9 @@ from uuid import uuid4
 from app.core.config import Settings
 from app.db.models import MediaAsset
 from app.services.content_analysis import AnalysisProviderError
+from app.services.media_repository import MediaRepository, MediaRepositoryError
 from app.services.provider_manager import ProviderManager
+from app.services.poster_design import PosterDesign, PosterDesignError
 from app.services.storage import StorageError
 from app.services.workflow_agents import (
     AnimationGeneratorAgent,
@@ -114,6 +116,7 @@ def _persist_artifacts(
     db: sqlite3.Connection,
     storage,
     artifacts: list[GeneratedArtifact],
+    media_repository: MediaRepository | None = None,
 ) -> list[MediaAsset]:
     stored_keys: list[str] = []
     assets: list[MediaAsset] = []
@@ -141,26 +144,36 @@ def _persist_artifacts(
                 storage_key=storage_key,
                 created_at=datetime.now(timezone.utc),
             )
-            db.execute(
-                """
-                INSERT INTO media_assets (
-                    id, original_filename, content_type, size_bytes, storage_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    asset.id,
-                    asset.original_filename,
-                    asset.content_type,
-                    asset.size_bytes,
-                    asset.storage_key,
-                    asset.created_at.isoformat(),
-                ),
-            )
             assets.append(asset)
-        db.commit()
+
+        # Save all object bytes before writing SQLite metadata. The metadata
+        # transaction would otherwise hold SQLite's writer lock while the next
+        # artifact tries to store its BLOB on a separate connection.
+        if media_repository is None:
+            for asset in assets:
+                db.execute(
+                    """
+                    INSERT INTO media_assets (
+                        id, original_filename, content_type, size_bytes, storage_key, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        asset.id,
+                        asset.original_filename,
+                        asset.content_type,
+                        asset.size_bytes,
+                        asset.storage_key,
+                        asset.created_at.isoformat(),
+                    ),
+                )
+            db.commit()
+        else:
+            for asset in assets:
+                media_repository.insert(asset)
         return assets
-    except (OSError, sqlite3.Error, StorageError):
-        db.rollback()
+    except (OSError, sqlite3.Error, StorageError, MediaRepositoryError):
+        if media_repository is None:
+            db.rollback()
         for key in stored_keys:
             try:
                 storage.delete(key)
@@ -203,16 +216,21 @@ def run_content_workflow(
     db: sqlite3.Connection,
     storage,
     settings: Settings,
+    media_repository: MediaRepository | None = None,
 ) -> WorkflowRunResponse:
     providers = ProviderManager(settings)
     gemini = providers.gemini_agent()
 
-    placeholders = ",".join("?" for _ in request.media_ids)
-    rows = db.execute(
-        f"SELECT * FROM media_assets WHERE id IN ({placeholders})",
-        tuple(request.media_ids),
-    ).fetchall()
-    by_id = {row["id"]: MediaAsset.from_row(row) for row in rows}
+    if media_repository is None:
+        placeholders = ",".join("?" for _ in request.media_ids)
+        rows = db.execute(
+            f"SELECT * FROM media_assets WHERE id IN ({placeholders})",
+            tuple(request.media_ids),
+        ).fetchall()
+        media_assets = [MediaAsset.from_row(row) for row in rows]
+    else:
+        media_assets = media_repository.list_by_ids(request.media_ids)
+    by_id = {asset.id: asset for asset in media_assets}
     if len(by_id) != len(request.media_ids):
         raise WorkflowMediaNotFound("One or more selected media assets do not exist")
     assets = [by_id[asset_id] for asset_id in request.media_ids]
@@ -261,7 +279,23 @@ def run_content_workflow(
             ) from exc
 
         designer = GraphicDesignerAgent()
-        poster = designer.render_poster(plan.graphic_brief, request.platform)
+        poster_design: PosterDesign | None = None
+        poster_error: str | None = None
+        try:
+            poster_design = designer.render_poster(
+                plan.graphic_brief,
+                request.platform,
+                primary_bytes,
+                primary.content_type,
+                workflow_id,
+            )
+        except PosterDesignError as exc:
+            poster_error = str(exc)
+            logger.warning(
+                "Poster design unavailable for %s: %s",
+                primary.original_filename,
+                exc,
+            )
         animation = AnimationGeneratorAgent().render_animated_title(plan.graphic_brief)
 
         with TemporaryDirectory(prefix="content-workflow-") as temp_dir:
@@ -324,13 +358,16 @@ def run_content_workflow(
                     details="No TTS or licensed-music provider is configured.",
                 )
             )
+            if poster_design is not None:
+                generated_artifacts.append(
+                    GeneratedArtifact(
+                        f"workflow-{workflow_id}-poster.png",
+                        "image/png",
+                        poster_design.content,
+                    )
+                )
             generated_artifacts.extend(
                 [
-                    GeneratedArtifact(
-                        f"workflow-{workflow_id}-poster.svg",
-                        "image/svg+xml",
-                        poster,
-                    ),
                     GeneratedArtifact(
                         f"workflow-{workflow_id}-animated-title.svg",
                         "image/svg+xml",
@@ -352,12 +389,17 @@ def run_content_workflow(
                     )
                 )
 
-        saved_assets = _persist_artifacts(db, storage, generated_artifacts)
+        saved_assets = _persist_artifacts(
+            db,
+            storage,
+            generated_artifacts,
+            media_repository,
+        )
     finally:
         gemini.release_media(remote_file_name)
 
     assets_by_filename = {asset.original_filename: asset for asset in saved_assets}
-    poster_asset = assets_by_filename[f"workflow-{workflow_id}-poster.svg"]
+    poster_asset = assets_by_filename.get(f"workflow-{workflow_id}-poster.png")
     animation_asset = assets_by_filename[f"workflow-{workflow_id}-animated-title.svg"]
     subtitle_asset = assets_by_filename[f"workflow-{workflow_id}-subtitles.srt"]
     video_asset = assets_by_filename.get(f"workflow-{workflow_id}-edited-video.mp4")
@@ -375,14 +417,31 @@ def run_content_workflow(
         ),
         _module_result(
             "graphic_designer",
-            "completed",
-            "Rendered an AI-directed vertical SVG poster from the approved design brief.",
-            {
-                "format": "SVG",
-                "provider": "local SVG renderer",
-                "method": "Gemini design brief rendered with a local vector template",
-            },
-            [poster_asset.id],
+            "completed" if poster_asset else "unavailable",
+            (
+                "Rendered a photo-led poster using the approved creative brief."
+                if poster_asset
+                else poster_error or "The poster could not be rendered from the source media."
+            ),
+            (
+                {
+                    "format": "PNG",
+                    "provider": "local Pillow composition renderer",
+                    "method": (
+                        "Uploaded source photo or extracted video frame with a brief-guided "
+                        "layout; no AI image generation is used."
+                    ),
+                    "layout": poster_design.layout,
+                    "dimensions": f"{poster_design.width}x{poster_design.height}",
+                    "source_media": primary.original_filename,
+                }
+                if poster_asset and poster_design
+                else {
+                    "provider": "local composition renderer",
+                    "source_media": primary.original_filename,
+                }
+            ),
+            [poster_asset.id] if poster_asset else [],
         ),
         _module_result(
             "video_editor",
@@ -474,7 +533,10 @@ def workflow_capabilities(settings: Settings) -> dict[str, object]:
             {
                 "id": "graphic_designer",
                 "status": gemini_status,
-                "message": "Gemini creates the design brief; the backend renders an SVG poster.",
+                "message": (
+                    "Gemini creates the design brief; the backend composes a photo-led "
+                    "PNG poster locally without image-generation AI."
+                ),
             },
             {
                 "id": "video_editor",

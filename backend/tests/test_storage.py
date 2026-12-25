@@ -40,6 +40,26 @@ class FakeConnection:
         self.closed = True
 
 
+class FakeDownloadResponse:
+    status = 200
+
+    def __init__(self, body):
+        self.body = body
+        self.offset = 0
+
+    def getheader(self, name):
+        if name == "Content-Length":
+            return str(len(self.body))
+        return None
+
+    def read(self, size=-1):
+        if size == -1:
+            size = len(self.body) - self.offset
+        chunk = self.body[self.offset : self.offset + size]
+        self.offset += len(chunk)
+        return chunk
+
+
 class StorageTests(unittest.TestCase):
     def test_local_storage_round_trip_and_rejects_traversal(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -80,6 +100,42 @@ class StorageTests(unittest.TestCase):
         )
         self.assertEqual(delete_connection.headers["content-length"], str(len(delete_connection.body)))
         self.assertTrue(delete_connection.closed)
+
+    def test_supabase_adapter_downloads_stream_and_content_length(self):
+        storage = SupabaseStorage("https://project.supabase.co", "secret", "creator-media")
+        download_connection = FakeConnection()
+        download_connection.getresponse = lambda: FakeDownloadResponse(b"downloaded bytes")
+        storage._connection = lambda: download_connection
+
+        chunks, size = storage.open("asset.mp4")
+
+        self.assertEqual(size, len(b"downloaded bytes"))
+        self.assertEqual(b"".join(chunks), b"downloaded bytes")
+        self.assertEqual(download_connection.request, ("GET", "/storage/v1/object/creator-media/asset.mp4"))
+        self.assertTrue(download_connection.closed)
+
+    def test_supabase_user_upload_uses_user_jwt_and_public_api_key(self):
+        storage = SupabaseStorage(
+            "https://project.supabase.co",
+            "server-secret",
+            "media",
+            "public-anon-key",
+        )
+        connection = FakeConnection()
+        storage._connection = lambda: connection
+        with SpooledTemporaryFile(mode="w+b") as source:
+            source.write(b"image bytes")
+            storage.put_as_user(
+                source,
+                "generated/user/request",
+                "image/png",
+                11,
+                "verified-user-jwt",
+            )
+
+        self.assertEqual(connection.headers["authorization"], "Bearer verified-user-jwt")
+        self.assertEqual(connection.headers["apikey"], "public-anon-key")
+        self.assertNotIn("server-secret", connection.headers.values())
 
 
 if __name__ == "__main__":

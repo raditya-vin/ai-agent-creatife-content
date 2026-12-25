@@ -57,7 +57,8 @@ const capabilityLabels: Record<string, string> = {
 
 const generationPrompts: Record<Capability, string> = {
   text: 'Return a JSON object with a concise "message" field confirming the text generation test.',
-  image_generation: "Create a simple abstract purple and teal geometric image on a plain background.",
+  image_generation:
+    "Create an original premium editorial Instagram visual for a fictional Indonesian lifestyle brand. Use a distinctive composition, restrained color palette, realistic texture, intentional negative space, and no visible text or logos.",
   video_generation: "A gentle cinematic view of a small paper boat floating on calm water at sunrise.",
 };
 

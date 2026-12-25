@@ -728,7 +728,13 @@ class ProviderManager:
         return self._gemini_media_generation(
             api_key,
             self.settings.gemini_image_model,
-            prompt,
+            (
+                f"{prompt.strip()}\n\n"
+                "Creative direction: produce a specific, non-generic composition. "
+                "Avoid repeated stock-photo layouts, centered flat mockups, glossy gradients, "
+                "generic AI aesthetics, and excessive text. Use deliberate art direction, "
+                "natural asymmetry, varied scale, authentic materials, and editorial negative space."
+            ),
             "image",
             {"type": "image"},
         )
@@ -752,7 +758,9 @@ class ProviderManager:
     ) -> tuple[bytes, str, dict[str, str]]:
         request = {
             "model": model,
-            "input": [{"type": "text", "text": prompt}],
+            # Gemini Interactions expects a plain string for a text-to-image
+            # request and returns the generated image in output_image.
+            "input": prompt,
             "response_format": response_format,
         }
         response, headers = _request_json(
@@ -772,9 +780,15 @@ class ProviderManager:
             raise AnalysisProviderError(
                 f"Gemini {media_type} generation did not complete."
             )
+        candidates = []
+        output_image = response.get("output_image")
+        if isinstance(output_image, dict):
+            candidates.append(output_image)
+
+        # Keep support for interleaved multimodal output and older responses.
         steps = response.get("steps", [])
         if not isinstance(steps, list):
-            raise AnalysisProviderError(f"Gemini returned no {media_type} output.")
+            steps = []
         for step in steps:
             if not isinstance(step, dict):
                 continue
@@ -786,21 +800,24 @@ class ProviderManager:
             for item in content_items:
                 if not isinstance(item, dict) or item.get("type") != media_type:
                     continue
-                encoded = item.get("data")
-                if not isinstance(encoded, str):
-                    continue
-                try:
-                    content = base64.b64decode(encoded, validate=True)
-                except (binascii.Error, ValueError) as exc:
-                    raise AnalysisProviderError(
-                        f"Gemini returned invalid {media_type} data."
-                    ) from exc
-                if content:
-                    mime_type = item.get("mime_type")
-                    expected_prefix = "image/" if media_type == "image" else "video/"
-                    if not isinstance(mime_type, str) or not mime_type.startswith(expected_prefix):
-                        mime_type = "image/png" if media_type == "image" else "video/mp4"
-                    return content, mime_type, headers
+                candidates.append(item)
+
+        for item in candidates:
+            encoded = item.get("data")
+            if not isinstance(encoded, str):
+                continue
+            try:
+                content = base64.b64decode(encoded, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise AnalysisProviderError(
+                    f"Gemini returned invalid {media_type} data."
+                ) from exc
+            if content:
+                mime_type = item.get("mime_type")
+                expected_prefix = "image/" if media_type == "image" else "video/"
+                if not isinstance(mime_type, str) or not mime_type.startswith(expected_prefix):
+                    mime_type = "image/png" if media_type == "image" else "video/mp4"
+                return content, mime_type, headers
         raise AnalysisProviderError(f"Gemini returned no {media_type} output.")
 
     def generate_media(

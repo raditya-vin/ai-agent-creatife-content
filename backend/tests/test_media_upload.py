@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 
 from app.api.media import get_media_content, list_media, router
-from app.db.database import connect_database, initialize_database
+from app.db.database import connect_database, get_media_repository, initialize_database
 from app.services.storage import LocalStorage
 
 
@@ -183,6 +183,7 @@ class MediaUploadTests(unittest.TestCase):
             app = FastAPI()
             app.state.storage = LocalStorage(str(root / "media"))
             app.include_router(router)
+            app.dependency_overrides[get_media_repository] = lambda: None
 
             async def database_dependency():
                 connection = await asyncio.to_thread(connect_database, database_url)
@@ -254,6 +255,7 @@ class MediaUploadTests(unittest.TestCase):
             app = FastAPI()
             app.state.storage = LocalStorage(str(root / "media"))
             app.include_router(router)
+            app.dependency_overrides[get_media_repository] = lambda: None
 
             async def database_dependency():
                 connection = await asyncio.to_thread(connect_database, database_url)

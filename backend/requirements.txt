@@ -4,3 +4,6 @@ python-multipart>=0.0.9,<1
 pydantic-settings>=2.4,<3
 keyring>=25.7,<26
 Pillow>=11.3,<13
+pytest>=9,<10
+pytest-asyncio>=1.5,<2
+httpx>=0.28,<1

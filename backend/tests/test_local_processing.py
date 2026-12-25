@@ -10,7 +10,12 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 from PIL import Image, ImageChops, ImageDraw
 
-from app.db.database import connect_database, get_db, initialize_database
+from app.db.database import (
+    connect_database,
+    get_db,
+    get_media_repository,
+    initialize_database,
+)
 from app.main import app
 from app.services.local_processing import (
     LocalProcessingError,
@@ -221,6 +226,7 @@ class LocalProcessingTests(unittest.TestCase):
             old_storage = getattr(app.state, "storage", None)
             app.state.storage = storage
             app.dependency_overrides[get_db] = lambda: db
+            app.dependency_overrides[get_media_repository] = lambda: None
             try:
                 client = TestClient(app, client=("127.0.0.1", 12345))
                 response = client.post(
@@ -261,6 +267,7 @@ class LocalProcessingTests(unittest.TestCase):
                 )
             finally:
                 app.dependency_overrides.pop(get_db, None)
+                app.dependency_overrides.pop(get_media_repository, None)
                 if old_storage is None:
                     delattr(app.state, "storage")
                 else:

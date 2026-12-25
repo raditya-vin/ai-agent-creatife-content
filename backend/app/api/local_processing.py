@@ -3,7 +3,7 @@ import logging
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.api.media import MediaResponse, serialize
 from app.core.config import get_settings
-from app.db.database import get_db
+from app.db.database import get_db, get_media_repository
 from app.db.models import MediaAsset
 from app.services.content_workflow import (
     GeneratedArtifact,
@@ -27,6 +27,7 @@ from app.services.local_processing import (
     process_image,
     render_poster,
 )
+from app.services.media_repository import MediaRepository, MediaRepositoryError
 from app.services.storage import StorageError, StorageNotFound
 from app.services.workflow_agents import FFmpegVideoEditorAgent
 
@@ -142,11 +143,28 @@ class LocalOutputResponse(BaseModel):
     processing: str
 
 
-def _asset(db: sqlite3.Connection, media_id: str) -> MediaAsset:
-    row = db.execute("SELECT * FROM media_assets WHERE id = ?", (media_id,)).fetchone()
-    if row is None:
+def _asset(
+    db: sqlite3.Connection,
+    media_id: str,
+    media_repository: MediaRepository | None = None,
+) -> MediaAsset:
+    if media_repository is not None:
+        try:
+            asset = media_repository.get(media_id)
+        except MediaRepositoryError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Supabase media metadata could not be read",
+            ) from exc
+    else:
+        row = db.execute(
+            "SELECT * FROM media_assets WHERE id = ?",
+            (media_id,),
+        ).fetchone()
+        asset = MediaAsset.from_row(row) if row is not None else None
+    if asset is None:
         raise HTTPException(status_code=404, detail="Source media was not found.")
-    return MediaAsset.from_row(row)
+    return asset
 
 
 def _read_image(request: Request, asset: MediaAsset) -> bytes:
@@ -174,12 +192,14 @@ def _save_output(
     content_type: str,
     content: bytes | Path,
     processing: str,
+    media_repository: MediaRepository | None = None,
 ) -> LocalOutputResponse:
     try:
         asset = _persist_artifacts(
             db,
             request.app.state.storage,
             [GeneratedArtifact(filename, content_type, content)],
+            media_repository,
         )[0]
     except StorageError as exc:
         logger.exception("Could not save local processing output")
@@ -187,6 +207,12 @@ def _save_output(
     except sqlite3.Error as exc:
         logger.exception("Could not save local processing output metadata")
         raise HTTPException(status_code=500, detail="Processed output metadata could not be saved.") from exc
+    except MediaRepositoryError as exc:
+        logger.exception("Could not save local processing output to Supabase")
+        raise HTTPException(
+            status_code=500,
+            detail="Processed output metadata could not be saved.",
+        ) from exc
     return LocalOutputResponse(
         generated_asset=serialize(asset),
         preview_url=f"/api/media/{asset.id}/preview",
@@ -200,8 +226,12 @@ def process_image_asset(
     payload: ImageProcessRequest,
     request: Request,
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
 ):
-    source = _asset(db, payload.media_id)
+    source = _asset(db, payload.media_id, media_repository)
     source_bytes = _read_image(request, source)
     try:
         output = process_image(
@@ -223,6 +253,7 @@ def process_image_asset(
         output.content_type,
         output.content,
         f"Local center crop and color adjustments; {output.width}x{output.height}.",
+        media_repository,
     )
 
 
@@ -231,14 +262,18 @@ def create_local_poster(
     payload: PosterRequest,
     request: Request,
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
 ):
-    product = _asset(db, payload.product_image_id)
+    product = _asset(db, payload.product_image_id, media_repository)
     product_bytes = _read_image(request, product)
     logo_bytes = None
     if payload.logo_image_id:
         if payload.logo_image_id == payload.product_image_id:
             raise HTTPException(status_code=422, detail="Product image and logo must be different files.")
-        logo = _asset(db, payload.logo_image_id)
+        logo = _asset(db, payload.logo_image_id, media_repository)
         logo_bytes = _read_image(request, logo)
     try:
         output = render_poster(
@@ -261,6 +296,7 @@ def create_local_poster(
         output.content_type,
         output.content,
         f"Local template poster; {output.width}x{output.height}.",
+        media_repository,
     )
 
 
@@ -269,16 +305,31 @@ def export_local_video(
     payload: VideoExportRequest,
     request: Request,
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
 ):
-    sources = [_asset(db, clip.media_id) for clip in payload.clips]
+    sources = [
+        _asset(db, clip.media_id, media_repository)
+        for clip in payload.clips
+    ]
     if any(source.content_type not in _RASTER_TYPES | _VIDEO_TYPES for source in sources):
         raise HTTPException(status_code=415, detail="Video clips must be supported images or videos.")
     if payload.audio_media_id and payload.audio_media_id in {clip.media_id for clip in payload.clips}:
         raise HTTPException(status_code=422, detail="An audio track cannot also be a video clip.")
-    audio = _asset(db, payload.audio_media_id) if payload.audio_media_id else None
+    audio = (
+        _asset(db, payload.audio_media_id, media_repository)
+        if payload.audio_media_id
+        else None
+    )
     if audio and audio.content_type not in _AUDIO_TYPES:
         raise HTTPException(status_code=415, detail="The selected audio track is not a supported audio file.")
-    subtitles = _asset(db, payload.subtitle_media_id) if payload.subtitle_media_id else None
+    subtitles = (
+        _asset(db, payload.subtitle_media_id, media_repository)
+        if payload.subtitle_media_id
+        else None
+    )
     if subtitles and (
         subtitles.content_type != "text/plain"
         or Path(subtitles.original_filename).suffix.lower() != ".srt"
@@ -343,6 +394,7 @@ def export_local_video(
             "video/mp4",
             result.output_path,
             result.summary,
+            media_repository,
         )
 
 
@@ -351,8 +403,12 @@ def export_local_animation(
     payload: AnimationRequest,
     request: Request,
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
 ):
-    source = _asset(db, payload.media_id)
+    source = _asset(db, payload.media_id, media_repository)
     source_bytes = _read_image(request, source)
     try:
         still = process_image(
@@ -400,4 +456,5 @@ def export_local_animation(
             "video/mp4",
             result.output_path,
             "Local FFmpeg zoom/pan, fade, and moving-text animation; not generative AI video.",
+            media_repository,
         )

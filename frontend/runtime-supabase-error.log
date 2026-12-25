@@ -1,0 +1,18 @@
+ ⨯ ./app/settings/providers/page.tsx
+Error:   [31mx[0m Expected ',', got ':'
+     ,-[[36;1;4mC:\Users\ASUS\OneDrive\Documents\interview\frontend\app\settings\providers\page.tsx[0m:103:1]
+ [2m100[0m |           supabase,
+ [2m101[0m |           data.session,
+ [2m102[0m |           `${apiUrl}/api/shared/projects`,
+ [2m103[0m |           cache: "no-store",
+     : [35;1m               ^[0m
+ [2m104[0m |         );
+ [2m105[0m |         const result = (await response.json().catch(() => null)) as
+ [2m105[0m |           | (Array<{ id: string }> & { detail?: string })
+     `----
+
+Caused by:
+    Syntax Error
+
+Import trace for requested module:
+./app/settings/providers/page.tsx

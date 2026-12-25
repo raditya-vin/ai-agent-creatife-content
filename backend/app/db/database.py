@@ -2,7 +2,10 @@ import sqlite3
 from pathlib import Path
 from typing import Generator
 
+from fastapi import HTTPException
+
 from app.core.config import get_settings
+from app.services.media_repository import create_media_repository
 
 
 CREATE_MEDIA_ASSETS_TABLE = """
@@ -13,6 +16,15 @@ CREATE TABLE IF NOT EXISTS media_assets (
     size_bytes INTEGER NOT NULL,
     storage_key VARCHAR(512) NOT NULL UNIQUE,
     created_at DATETIME NOT NULL
+)
+"""
+
+CREATE_MEDIA_OBJECTS_TABLE = """
+CREATE TABLE IF NOT EXISTS media_objects (
+    storage_key VARCHAR(512) NOT NULL PRIMARY KEY,
+    content_type VARCHAR(100) NOT NULL,
+    data BLOB NOT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 )
 """
 
@@ -71,6 +83,7 @@ def initialize_database(database_url: str | None = None) -> None:
     connection = connect_database(database_url)
     try:
         connection.execute(CREATE_MEDIA_ASSETS_TABLE)
+        connection.execute(CREATE_MEDIA_OBJECTS_TABLE)
         connection.execute(CREATE_PROVIDER_STATUS_TABLE)
         connection.execute(CREATE_PROVIDER_PREFERENCES_TABLE)
         connection.executemany(
@@ -96,3 +109,10 @@ def get_db() -> Generator[sqlite3.Connection, None, None]:
         yield connection
     finally:
         connection.close()
+
+
+def get_media_repository():
+    try:
+        return create_media_repository(get_settings())
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc

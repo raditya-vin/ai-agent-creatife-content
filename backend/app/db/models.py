@@ -11,6 +11,7 @@ class MediaAsset:
     size_bytes: int
     storage_key: str
     created_at: datetime
+    asset_url: str | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "MediaAsset":
@@ -21,4 +22,5 @@ class MediaAsset:
             size_bytes=row["size_bytes"],
             storage_key=row["storage_key"],
             created_at=datetime.fromisoformat(row["created_at"]),
+            asset_url=row["asset_url"] if "asset_url" in row.keys() else None,
         )

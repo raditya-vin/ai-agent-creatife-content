@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import sqlite3
 import tempfile
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from PIL import Image, ImageDraw
 
 from app.api.workflow import run_workflow
 from app.core.config import Settings
@@ -77,6 +79,16 @@ def sample_plan() -> ContentPlan:
     )
 
 
+def sample_photo(base_color: str = "#6f3f32") -> bytes:
+    image = Image.new("RGB", (480, 640), base_color)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 480, 210), fill="#e5b35e")
+    draw.ellipse((118, 185, 368, 435), fill="#f3e7d0")
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
 class ContentWorkflowTests(unittest.TestCase):
     def test_planner_contract_rejects_non_sequential_storyboards(self):
         data = sample_plan().model_dump()
@@ -84,15 +96,83 @@ class ContentWorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ContentPlan.model_validate(data)
 
-    def test_graphic_designer_renders_escaped_valid_svg(self):
+    def test_graphic_designer_uses_source_photo_and_platform_dimensions(self):
         plan = sample_plan()
         poster = GraphicDesignerAgent().render_poster(
             plan.graphic_brief,
-            plan.platform,
+            "instagram",
+            sample_photo(),
+            "image/jpeg",
+            "instagram-test",
         )
-        root = ET.fromstring(poster)
-        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
-        self.assertIn(b"&lt;", poster)
+        with Image.open(io.BytesIO(poster.content)) as output:
+            output.verify()
+        with Image.open(io.BytesIO(poster.content)) as output:
+            self.assertEqual(output.size, (1080, 1350))
+            self.assertEqual(output.format, "PNG")
+            self.assertGreater(len(output.getcolors(maxcolors=100000) or []), 20)
+        alternate_source = GraphicDesignerAgent().render_poster(
+            plan.graphic_brief,
+            "instagram",
+            sample_photo("#274d8f"),
+            "image/jpeg",
+            "instagram-test",
+        )
+        self.assertNotEqual(poster.content, alternate_source.content)
+        self.assertIn(poster.layout, {
+            "full_bleed_editorial",
+            "photo_top_editorial",
+            "photo_bottom_cover",
+        })
+
+    def test_graphic_designer_varies_layout_and_supports_tiktok_dimensions(self):
+        plan = sample_plan()
+        layouts = set()
+        for seed in range(18):
+            poster = GraphicDesignerAgent().render_poster(
+                plan.graphic_brief,
+                "tiktok",
+                sample_photo(),
+                "image/jpeg",
+                str(seed),
+            )
+            layouts.add(poster.layout)
+            self.assertEqual((poster.width, poster.height), (1080, 1920))
+        self.assertEqual(
+            layouts,
+            {
+                "full_bleed_editorial",
+                "photo_top_editorial",
+                "photo_bottom_cover",
+            },
+        )
+
+    def test_graphic_designer_uses_a_frame_from_uploaded_video(self):
+        plan = sample_plan()
+
+        def fake_ffmpeg(command, **kwargs):
+            self.assertEqual(kwargs["timeout"], 30)
+            Image.open(io.BytesIO(sample_photo())).save(command[-1], format="PNG")
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch("app.services.workflow_agents.shutil.which", return_value="ffmpeg"),
+            patch(
+                "app.services.workflow_agents.subprocess.run",
+                side_effect=fake_ffmpeg,
+            ) as run,
+        ):
+            poster = GraphicDesignerAgent().render_poster(
+                plan.graphic_brief,
+                "instagram",
+                b"uploaded-video",
+                "video/mp4",
+                "video-test",
+            )
+
+        self.assertEqual(poster.width, 1080)
+        self.assertEqual(poster.height, 1350)
+        self.assertEqual(run.call_args.args[0][run.call_args.args[0].index("-i") + 1].split("\\")[-1], "source.mp4")
 
     def test_video_editor_builds_safe_multi_input_ffmpeg_command(self):
         editor = FFmpegVideoEditorAgent(executable="ffmpeg")
@@ -150,6 +230,9 @@ class ContentWorkflowTests(unittest.TestCase):
             poster = GraphicDesignerAgent().render_poster(
                 sample_plan().graphic_brief,
                 "instagram",
+                sample_photo(),
+                "image/jpeg",
+                "storage-test",
             )
             try:
                 saved = _persist_artifacts(
@@ -157,9 +240,9 @@ class ContentWorkflowTests(unittest.TestCase):
                     storage,
                     [
                         GeneratedArtifact(
-                            "poster.svg",
-                            "image/svg+xml",
-                            poster,
+                            "poster.png",
+                            "image/png",
+                            poster.content,
                         )
                     ],
                 )
@@ -168,9 +251,9 @@ class ContentWorkflowTests(unittest.TestCase):
                     (saved[0].id,),
                 ).fetchone()
                 content, size = storage.open(row["storage_key"])
-                self.assertEqual(b"".join(content), poster)
+                self.assertEqual(b"".join(content), poster.content)
                 self.assertEqual(size, row["size_bytes"])
-                self.assertEqual(row["content_type"], "image/svg+xml")
+                self.assertEqual(row["content_type"], "image/png")
             finally:
                 connection.close()
 

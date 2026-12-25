@@ -4,9 +4,15 @@ import subprocess
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from xml.sax.saxutils import escape
 
 from app.services.content_analysis import GeminiContentAnalysisAgent
+from app.services.poster_design import (
+    PosterDesign,
+    PosterDesignError,
+    render_poster_design,
+)
 from app.services.workflow_models import (
     AudioSubtitleResult,
     ContentPlan,
@@ -76,29 +82,93 @@ class ContentPlannerAgent:
 
 
 class GraphicDesignerAgent:
-    width = 1080
-    height = 1920
+    def render_poster(
+        self,
+        brief: GraphicBrief,
+        platform: str,
+        source_media: bytes,
+        content_type: str,
+        variation_seed: str,
+    ) -> PosterDesign:
+        if content_type.startswith("image/"):
+            source_image = source_media
+        elif content_type.startswith("video/"):
+            source_image = self._extract_video_frame(source_media, content_type)
+        else:
+            raise PosterDesignError("Posters require an uploaded photo or video.")
 
-    def render_poster(self, brief: GraphicBrief, platform: str) -> bytes:
-        lines = textwrap.wrap(brief.headline, width=18, break_long_words=True)[:4]
-        title = "".join(
-            f'<text x="88" y="{690 + index * 112}" fill="{brief.text_color}" '
-            f'font-size="88" font-weight="700">{escape(line)}</text>'
-            for index, line in enumerate(lines)
+        return render_poster_design(
+            source_image,
+            platform,
+            brief.headline,
+            brief.subheadline,
+            brief.background_color,
+            brief.text_color,
+            brief.accent_color,
+            variation_seed,
         )
-        subtitle = escape(brief.subheadline)
-        svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{self.width}" height="{self.height}" viewBox="0 0 {self.width} {self.height}">
-<title>{escape(brief.headline)}</title>
-<rect width="100%" height="100%" fill="{brief.background_color}"/>
-<circle cx="910" cy="270" r="220" fill="{brief.accent_color}" opacity=".28"/>
-<rect x="88" y="188" width="116" height="12" rx="6" fill="{brief.accent_color}"/>
-<text x="88" y="268" fill="{brief.text_color}" opacity=".76" font-family="Arial,sans-serif" font-size="30" letter-spacing="5">{escape(platform.upper())}</text>
-<g font-family="Arial,sans-serif">{title}</g>
-<text x="92" y="1190" fill="{brief.text_color}" opacity=".82" font-family="Arial,sans-serif" font-size="36">{subtitle}</text>
-<rect x="88" y="1570" width="904" height="2" fill="{brief.text_color}" opacity=".22"/>
-<text x="88" y="1640" fill="{brief.text_color}" opacity=".68" font-family="Arial,sans-serif" font-size="26">CONTENT STUDIO</text>
-</svg>"""
-        return svg.encode("utf-8")
+
+    @staticmethod
+    def _extract_video_frame(source_media: bytes, content_type: str) -> bytes:
+        executable = shutil.which("ffmpeg")
+        if not executable:
+            raise PosterDesignError(
+                "FFmpeg is required to use an uploaded video in the poster."
+            )
+
+        suffix = {
+            "video/mp4": ".mp4",
+            "video/quicktime": ".mov",
+            "video/webm": ".webm",
+            "video/x-msvideo": ".avi",
+            "video/avi": ".avi",
+        }.get(content_type)
+        if suffix is None:
+            raise PosterDesignError("The uploaded video format is not supported.")
+
+        with TemporaryDirectory(prefix="poster-frame-") as directory:
+            source_path = Path(directory) / f"source{suffix}"
+            frame_path = Path(directory) / "poster-frame.png"
+            source_path.write_bytes(source_media)
+            for seek in ("1", "0"):
+                try:
+                    result = subprocess.run(
+                        [
+                            executable,
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            seek,
+                            "-i",
+                            str(source_path),
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            "scale=1600:1600:force_original_aspect_ratio=decrease",
+                            "-y",
+                            str(frame_path),
+                        ],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise PosterDesignError(
+                        "FFmpeg could not extract a frame from the uploaded video."
+                    ) from exc
+                if (
+                    result.returncode == 0
+                    and frame_path.is_file()
+                    and frame_path.stat().st_size > 0
+                ):
+                    return frame_path.read_bytes()
+                if frame_path.exists():
+                    frame_path.unlink()
+
+        raise PosterDesignError(
+            "No usable frame could be extracted from the uploaded video."
+        )
 
 
 class AnimationGeneratorAgent:

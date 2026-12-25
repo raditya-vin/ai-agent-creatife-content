@@ -3,17 +3,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import Annotated
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import logging
 import sqlite3
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel
 from starlette.responses import StreamingResponse
 from urllib.parse import quote
 
 from app.core.config import get_settings
-from app.db.database import get_db
+from app.db.database import get_db, get_media_repository
 from app.db.models import MediaAsset
 from app.services.content_analysis import (
     AnalysisError,
@@ -22,7 +22,13 @@ from app.services.content_analysis import (
     ContentAnalysis,
 )
 from app.services.storage import StorageError, StorageNotFound
+from app.services.media_repository import (
+    MediaRepository,
+    MediaRepositoryError,
+    UserSupabaseMediaRepository,
+)
 from app.services.provider_manager import ProviderManager, CredentialStoreUnavailable
+from app.api.shared_data import get_project_media_repository
 
 router = APIRouter(prefix="/api/media", tags=["media"])
 settings = get_settings()
@@ -101,6 +107,7 @@ class MediaResponse(BaseModel):
     content_type: str
     size_bytes: int
     created_at: str
+    url: str
 
 
 class MediaAnalysisResponse(BaseModel):
@@ -121,7 +128,79 @@ def serialize(asset: MediaAsset) -> MediaResponse:
         content_type=asset.content_type,
         size_bytes=asset.size_bytes,
         created_at=created_at.isoformat(),
+        url=asset.asset_url or f"/api/media/{asset.id}/preview",
     )
+
+
+def _request_repository(
+    authorization: str | None,
+    project_id: str | None,
+    media_repository: MediaRepository | None,
+    *,
+    require_editor: bool = False,
+) -> MediaRepository | None:
+    if not isinstance(authorization, str):
+        authorization = None
+    if not isinstance(project_id, str):
+        project_id = None
+    if getattr(settings, "database_backend", "sqlite") != "supabase":
+        if authorization and project_id:
+            raise HTTPException(
+                status_code=503,
+                detail="Supabase media storage is not enabled on this backend",
+            )
+        return media_repository
+    if media_repository is None:
+        return media_repository
+    if project_id is None:
+        raise HTTPException(status_code=422, detail="A project_id is required for Supabase media")
+    try:
+        parsed_project_id = UUID(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="project_id must be a UUID") from exc
+    return get_project_media_repository(
+        authorization,
+        parsed_project_id,
+        require_editor=require_editor,
+    )
+
+
+def _open_asset(request: Request, asset: MediaAsset, repository: MediaRepository | None):
+    storage = request.app.state.storage
+    if isinstance(repository, UserSupabaseMediaRepository):
+        return storage.open_as_user(asset.storage_key, repository.user_token)
+    return storage.open(asset.storage_key)
+
+
+class _UserScopedStorage:
+    def __init__(self, storage, repository: MediaRepository | None):
+        self.storage = storage
+        self.repository = repository
+
+    def open(self, key: str):
+        if isinstance(self.repository, UserSupabaseMediaRepository):
+            return self.storage.open_as_user(key, self.repository.user_token)
+        return self.storage.open(key)
+
+
+def _asset(
+    db: sqlite3.Connection,
+    media_id: str,
+    media_repository: MediaRepository | None,
+) -> MediaAsset | None:
+    if media_repository is not None:
+        try:
+            return media_repository.get(media_id)
+        except MediaRepositoryError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Supabase media metadata could not be read",
+            ) from exc
+    row = db.execute(
+        "SELECT * FROM media_assets WHERE id = ?",
+        (media_id,),
+    ).fetchone()
+    return MediaAsset.from_row(row) if row is not None else None
 
 
 @router.post("", response_model=MediaResponse, status_code=status.HTTP_201_CREATED)
@@ -129,7 +208,19 @@ async def upload_media(
     request: Request,
     file: Annotated[UploadFile, File()],
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
+    project_id: Annotated[str | None, Form()] = None,
+    authorization: Annotated[str | None, Header()] = None,
 ):
+    media_repository = _request_repository(
+        authorization,
+        project_id,
+        media_repository,
+        require_editor=True,
+    )
     content_type = (file.content_type or "").lower()
     extension = ALLOWED_TYPES.get(content_type)
     if extension is None:
@@ -165,38 +256,68 @@ async def upload_media(
                 )
 
             storage = request.app.state.storage
-            storage.put(staged, storage_key, content_type, size)
+            media_id = str(uuid4())
             asset = MediaAsset(
-                id=str(uuid4()),
+                id=media_id,
                 original_filename=safe_filename,
                 content_type=content_type,
                 size_bytes=size,
                 storage_key=storage_key,
                 created_at=datetime.now(timezone.utc),
-            )
-            db.execute(
-                """
-                INSERT INTO media_assets (
-                    id, original_filename, content_type, size_bytes, storage_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    asset.id,
-                    asset.original_filename,
-                    asset.content_type,
-                    asset.size_bytes,
-                    asset.storage_key,
-                    asset.created_at.isoformat(),
+                asset_url=(
+                    f"/api/media/{media_id}/preview?project_id={media_repository.project_id}"
+                    if isinstance(media_repository, UserSupabaseMediaRepository)
+                    else None
                 ),
             )
-            db.commit()
+            if isinstance(media_repository, UserSupabaseMediaRepository):
+                media_repository.insert(asset)
+                try:
+                    storage.put_as_user(
+                        staged,
+                        storage_key,
+                        content_type,
+                        size,
+                        media_repository.user_token,
+                    )
+                except StorageError:
+                    try:
+                        storage.delete_as_user(storage_key, media_repository.user_token)
+                    except StorageError:
+                        logger.exception("Could not clean up failed Supabase media upload: %s", storage_key)
+                        raise
+                    media_repository.delete(asset.id)
+                    raise
+            else:
+                storage.put(staged, storage_key, content_type, size)
+            if media_repository is None:
+                db.execute(
+                    """
+                    INSERT INTO media_assets (
+                        id, original_filename, content_type, size_bytes, storage_key, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        asset.id,
+                        asset.original_filename,
+                        asset.content_type,
+                        asset.size_bytes,
+                        asset.storage_key,
+                        asset.created_at.isoformat(),
+                    ),
+                )
+                db.commit()
+            elif not isinstance(media_repository, UserSupabaseMediaRepository):
+                media_repository.insert(asset)
             return serialize(asset)
     except HTTPException:
         raise
     except StorageError as exc:
         db.rollback()
         cleanup_storage = getattr(request.app.state, "storage", None)
-        if cleanup_storage is not None:
+        if cleanup_storage is not None and not isinstance(
+            media_repository, UserSupabaseMediaRepository
+        ):
             try:
                 cleanup_storage.delete(storage_key)
             except StorageError:
@@ -210,16 +331,46 @@ async def upload_media(
         except StorageError:
             logger.exception("Could not clean up media after database failure: %s", storage_key)
         raise HTTPException(status_code=500, detail="Media metadata could not be saved") from exc
+    except MediaRepositoryError as exc:
+        logger.exception("Supabase media metadata persistence failed for upload %s", storage_key)
+        if not isinstance(media_repository, UserSupabaseMediaRepository):
+            try:
+                request.app.state.storage.delete(storage_key)
+            except StorageError:
+                logger.exception("Could not clean up media after Supabase failure: %s", storage_key)
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+        ) from exc
     finally:
         await file.close()
 
 
 @router.get("", response_model=list[MediaResponse])
-def list_media(db: sqlite3.Connection = Depends(get_db)):
-    assets = db.execute(
-        "SELECT * FROM media_assets ORDER BY created_at DESC"
-    ).fetchall()
-    return [serialize(MediaAsset.from_row(asset)) for asset in assets]
+def list_media(
+    db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
+    project_id: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
+):
+    media_repository = _request_repository(authorization, project_id, media_repository)
+    if media_repository is not None:
+        try:
+            assets = media_repository.list()
+        except MediaRepositoryError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+            ) from exc
+    else:
+        rows = db.execute(
+            "SELECT * FROM media_assets ORDER BY created_at DESC"
+        ).fetchall()
+        assets = [MediaAsset.from_row(row) for row in rows]
+    return [serialize(asset) for asset in assets]
 
 
 @router.get("/{asset_id}/content")
@@ -227,14 +378,19 @@ def get_media_content(
     asset_id: str,
     request: Request,
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
+    project_id: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ):
-    row = db.execute("SELECT * FROM media_assets WHERE id = ?", (asset_id,)).fetchone()
-    if row is None:
+    media_repository = _request_repository(authorization, project_id, media_repository)
+    asset = _asset(db, asset_id, media_repository)
+    if asset is None:
         raise HTTPException(status_code=404, detail="Media asset not found")
-
-    asset = MediaAsset.from_row(row)
     try:
-        content, size = request.app.state.storage.open(asset.storage_key)
+        content, size = _open_asset(request, asset, media_repository)
     except StorageNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except StorageError as exc:
@@ -255,19 +411,24 @@ def get_media_preview(
     asset_id: str,
     request: Request,
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
+    project_id: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ):
-    row = db.execute("SELECT * FROM media_assets WHERE id = ?", (asset_id,)).fetchone()
-    if row is None:
+    media_repository = _request_repository(authorization, project_id, media_repository)
+    asset = _asset(db, asset_id, media_repository)
+    if asset is None:
         raise HTTPException(status_code=404, detail="Media asset not found")
-
-    asset = MediaAsset.from_row(row)
     if asset.content_type not in PREVIEW_TYPES:
         raise HTTPException(
             status_code=415,
             detail="Preview is available for raster images and common video formats only.",
         )
     try:
-        content, size = request.app.state.storage.open(asset.storage_key)
+        content, size = _open_asset(request, asset, media_repository)
     except StorageNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except StorageError as exc:
@@ -313,12 +474,17 @@ async def analyze_media(
     asset_id: str,
     request: Request,
     db: sqlite3.Connection = Depends(get_db),
+    media_repository: Annotated[
+        MediaRepository | None,
+        Depends(get_media_repository),
+    ] = None,
+    project_id: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ):
-    row = db.execute("SELECT * FROM media_assets WHERE id = ?", (asset_id,)).fetchone()
-    if row is None:
+    media_repository = _request_repository(authorization, project_id, media_repository)
+    asset = _asset(db, asset_id, media_repository)
+    if asset is None:
         raise HTTPException(status_code=404, detail="Media asset not found")
-
-    asset = MediaAsset.from_row(row)
     if asset.content_type not in ANALYZABLE_TYPES:
         raise HTTPException(
             status_code=415,
@@ -335,7 +501,7 @@ async def analyze_media(
     try:
         media = await asyncio.to_thread(
             _read_media,
-            request.app.state.storage,
+            _UserScopedStorage(request.app.state.storage, media_repository),
             asset.storage_key,
             asset.size_bytes,
             settings.max_upload_bytes,
