@@ -15,7 +15,11 @@ class Settings(BaseSettings):
     storage_backend: str = "local"
     local_storage_path: str = "./data/media"
     max_upload_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
-    cors_origins: list[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
+    cors_origins: list[str] = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "https://frontend-pi-virid-14.vercel.app",
+    ]
     supabase_url: str | None = None
     supabase_anon_key: SecretStr | None = None
     supabase_service_role_key: SecretStr | None = None
